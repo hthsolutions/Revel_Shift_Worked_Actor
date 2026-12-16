@@ -2,6 +2,7 @@ import hashlib
 import os
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from supabase import create_client
@@ -25,6 +26,12 @@ WEEKDAYS = (
     "saturday",
     "sunday",
 )
+
+# Revel clock times are store-local. Leander, Marble Falls,
+# Lampasas, and Temple are all Central, while the actor
+# container clock is UTC.
+STORE_TIMEZONE = ZoneInfo("America/Chicago")
+OPEN_SHIFT_END = "NOW"
 
 
 # ============================================================
@@ -500,6 +507,29 @@ def parse_interval(interval):
     return start_time, end_time
 
 
+def is_open_shift_end(end_time):
+    """
+    Revel writes NOW as the clock-out while the employee is still
+    clocked in, for example 7:25AM - NOW.
+    """
+    return str(end_time).strip().upper() == OPEN_SHIFT_END
+
+
+def current_store_time():
+    """
+    Current minute in Central time, without a timezone label.
+
+    Shift timestamps in this pipeline are naive store-local times.
+    """
+    current = datetime.now(STORE_TIMEZONE).replace(
+        second=0,
+        microsecond=0,
+        tzinfo=None,
+    )
+
+    return pd.Timestamp(current)
+
+
 def clock_on_date(shift_start, end_time):
     """
     Places the clock-out on the shift date, rolling to the next
@@ -517,6 +547,27 @@ def clock_on_date(shift_start, end_time):
         shift_end = shift_end + pd.Timedelta(days=1)
 
     return shift_end
+
+
+def resolve_shift_end(shift_start, end_time, now):
+    """
+    Closed shifts use the printed clock-out. An open shift ends
+    at the current Central minute so the week can still be priced.
+    """
+    if not is_open_shift_end(end_time):
+        return clock_on_date(shift_start, end_time)
+
+    if now + pd.Timedelta(minutes=15) < shift_start:
+        raise ValueError(
+            "Open shift clock-out NOW is "
+            f"{now} Central, which is before clock-in "
+            f"{shift_start}."
+        )
+
+    if now < shift_start:
+        return shift_start
+
+    return now
 
 
 def get_shift_interval_duration(start_time, end_time):
@@ -563,6 +614,10 @@ def reshape_shift_intervals(df_shifts):
 
     Hours come from those clock ranges. The report's Total Hours column
     is ignored because it does not match the ranges on the grid.
+
+    A range that is still open, such as 7:25AM - NOW, is closed at
+    the current Central minute. The next run replaces the week, so
+    the partial hours are replaced after the employee clocks out.
     """
     require_columns(
         df_shifts,
@@ -625,6 +680,14 @@ def reshape_shift_intervals(df_shifts):
                         f"on {column}."
                     )
 
+                if is_open_shift_end(end_time):
+                    hours = None
+                else:
+                    hours = get_shift_interval_duration(
+                        start_time,
+                        end_time,
+                    )
+
                 interval_list.append({
                     "employee": employee,
                     "role": role,
@@ -633,10 +696,7 @@ def reshape_shift_intervals(df_shifts):
                     "date": date_value,
                     "start_time": start_time,
                     "end_time": end_time,
-                    "hours": get_shift_interval_duration(
-                        start_time,
-                        end_time,
-                    ),
+                    "hours": hours,
                 })
 
     shifts = pd.DataFrame(interval_list)
@@ -674,13 +734,50 @@ def reshape_shift_intervals(df_shifts):
             f"{sample['employee']} interval '{sample['interval']}'."
         )
 
+    now = current_store_time()
+
     shifts["shift_end"] = [
-        clock_on_date(start, end_time)
+        resolve_shift_end(start, end_time, now)
         for start, end_time in zip(
             shifts["shift_start"],
             shifts["end_time"],
         )
     ]
+
+    open_shifts = shifts["end_time"].map(is_open_shift_end)
+
+    if open_shifts.any():
+        shifts.loc[open_shifts, "hours"] = [
+            round_hours(
+                (end - start).total_seconds() / 3600
+            )
+            for start, end in zip(
+                shifts.loc[open_shifts, "shift_start"],
+                shifts.loc[open_shifts, "shift_end"],
+            )
+        ]
+
+        for row in shifts.loc[open_shifts].itertuples(
+            index=False,
+        ):
+            clock_out = (
+                row.shift_end.strftime("%I:%M%p").lstrip("0")
+            )
+            print(
+                "Open shift "
+                f"'{row.interval}' for {row.employee} "
+                f"on {row.date.strftime('%Y-%m-%d')} is still "
+                "clocked in. Hours are calculated through "
+                f"{clock_out} Central time."
+            )
+
+    if shifts["hours"].isna().any():
+        sample = shifts[shifts["hours"].isna()].iloc[0]
+        raise ValueError(
+            "Could not calculate hours for "
+            f"{sample['employee']} interval "
+            f"'{sample['interval']}'."
+        )
 
     shifts = (
         shifts
